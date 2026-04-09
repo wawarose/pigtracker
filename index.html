@@ -11,7 +11,7 @@
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
         import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-        import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
         // Firebase 配置初始化
         let config = {};
@@ -37,7 +37,6 @@
 
         async function initFirebase(auth, db) {
             try {
-                // 優先使用自定義 Token，否則使用匿名登錄
                 if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
                     await signInWithCustomToken(auth, __initial_auth_token);
                 } else {
@@ -49,7 +48,6 @@
                         window.systemUid = user.uid;
                         const savedCustomId = localStorage.getItem('custom_sync_id');
                         
-                        // 修正權限問題：自定義 ID 使用公共路徑，系統 ID 使用私有路徑
                         const isCustom = !!savedCustomId;
                         const effectiveId = isCustom ? savedCustomId : user.uid;
                         
@@ -76,19 +74,27 @@
             }
         }
 
-        // 核心修正：根據是否為自定義 ID 決定 Firestore 路徑
+        // 修正 Firestore 路徑邏輯：確保路徑段數為偶數
         function setupRealtimeSync(db, id, isCustom) {
-            if (currentUnsubscribe) currentUnsubscribe();
+            if (currentUnsubscribe) {
+                currentUnsubscribe();
+                currentUnsubscribe = null;
+            }
             
-            // 規則 1: 公共數據 path: /artifacts/{appId}/public/data/{collectionName}
-            // 規則 1: 私人數據 path: /artifacts/{appId}/users/{userId}/{collectionName}
+            window.records = [];
+            window.updateUI();
+
+            // 修正點：使用 doc(db, 'artifacts', appId, 'public', 'data', 'custom_ids', id, 'records') 
+            // 確保路徑為：集合/文件/集合/文件/集合/文件/集合/文件 (8段，偶數)
+            // 或者簡化為：artifacts(1)/appId(2)/public(3)/data(4)/shared_records(5)/id(6)
             const recordsRef = isCustom 
-                ? doc(db, 'artifacts', window.appId, 'public', 'data', id)
+                ? doc(db, 'artifacts', window.appId, 'public', 'data', 'shared_records', id)
                 : doc(db, 'artifacts', window.appId, 'users', id, 'data', 'records');
 
             currentUnsubscribe = onSnapshot(recordsRef, (docSnap) => {
                 if (docSnap.exists()) {
                     window.records = docSnap.data().list || [];
+                    console.log("Data synced from ID:", id, window.records.length, "items");
                 } else {
                     window.records = [];
                 }
@@ -96,8 +102,8 @@
                 if (window.currentTab === 'analysis') window.updateAnalysis();
             }, (error) => {
                 console.error("Snapshot error:", error);
-                // 如果是權限錯誤，通常是因為路徑不符合 Firebase Rules
-                showToast("同步權限不足，請檢查 ID");
+                // 如果是權限錯誤，通常是因為路徑不符合安全性規則
+                showToast("同步失敗：請檢查路徑或權限");
             });
         }
 
@@ -110,8 +116,9 @@
             }
 
             const isCustom = window.isUsingCustomId;
+            // 同樣修正儲存路徑
             const recordsRef = isCustom 
-                ? doc(window.db, 'artifacts', window.appId, 'public', 'data', window.currentActiveUid)
+                ? doc(window.db, 'artifacts', window.appId, 'public', 'data', 'shared_records', window.currentActiveUid)
                 : doc(window.db, 'artifacts', window.appId, 'users', window.currentActiveUid, 'data', 'records');
 
             try {
@@ -149,15 +156,20 @@
                 showToast("ID 不可為空");
                 return;
             }
+            
             localStorage.setItem('custom_sync_id', newId);
             window.currentActiveUid = newId;
             window.isUsingCustomId = true;
             
             updateSyncStatusUI(newId, true);
-            if (window.db) setupRealtimeSync(window.db, newId, true);
             
-            showToast(`已切換至公共 ID：${newId}`);
+            if (window.db) {
+                setupRealtimeSync(window.db, newId, true);
+            }
+            
+            showToast(`已成功切換 ID: ${newId}`);
             closeModal('id-modal');
+            switchTab('input');
         };
 
         window.resetToSystemIdAction = () => {
@@ -171,6 +183,7 @@
             
             showToast("已恢復原始私有帳號");
             closeModal('reset-modal');
+            switchTab('input');
         };
 
         window.onload = () => {
