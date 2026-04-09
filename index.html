@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>收豬簿 - CSV 備份版</title>
+    <title>收豬簿</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     
@@ -11,7 +11,7 @@
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
         import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-        import { getFirestore, doc, setDoc, onSnapshot, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
         // Firebase 配置初始化
         let config = {};
@@ -46,16 +46,10 @@
                 onAuthStateChanged(auth, (user) => {
                     if (user) {
                         window.systemUid = user.uid;
-                        const savedCustomId = localStorage.getItem('custom_sync_id');
+                        window.currentActiveUid = user.uid;
                         
-                        const isCustom = !!savedCustomId;
-                        const effectiveId = isCustom ? savedCustomId : user.uid;
-                        
-                        window.currentActiveUid = effectiveId;
-                        window.isUsingCustomId = isCustom;
-                        
-                        updateSyncStatusUI(effectiveId, isCustom);
-                        setupRealtimeSync(db, effectiveId, isCustom);
+                        updateSyncStatusUI(user.uid);
+                        setupRealtimeSync(db, user.uid);
                     }
                 });
             } catch (error) {
@@ -64,18 +58,12 @@
             }
         }
 
-        function updateSyncStatusUI(uid, isCustom) {
+        function updateSyncStatusUI(uid) {
             const display = document.getElementById('user-id-display');
-            const tag = document.getElementById('is-shared-tag');
             if(display) display.innerText = uid;
-            if(tag) {
-                tag.classList.toggle('hide', !isCustom);
-                tag.innerText = isCustom ? "自定義帳號" : "原始帳號";
-            }
         }
 
-        // 修正 Firestore 路徑邏輯：確保路徑段數為偶數
-        function setupRealtimeSync(db, id, isCustom) {
+        function setupRealtimeSync(db, id) {
             if (currentUnsubscribe) {
                 currentUnsubscribe();
                 currentUnsubscribe = null;
@@ -84,26 +72,27 @@
             window.records = [];
             window.updateUI();
 
-            // 修正點：使用 doc(db, 'artifacts', appId, 'public', 'data', 'custom_ids', id, 'records') 
-            // 確保路徑為：集合/文件/集合/文件/集合/文件/集合/文件 (8段，偶數)
-            // 或者簡化為：artifacts(1)/appId(2)/public(3)/data(4)/shared_records(5)/id(6)
-            const recordsRef = isCustom 
-                ? doc(db, 'artifacts', window.appId, 'public', 'data', 'shared_records', id)
-                : doc(db, 'artifacts', window.appId, 'users', id, 'data', 'records');
+            // 使用私有路徑：artifacts/appId/users/userId/data/records
+            const recordsRef = doc(db, 'artifacts', window.appId, 'users', id, 'data', 'records');
 
             currentUnsubscribe = onSnapshot(recordsRef, (docSnap) => {
+                const indicator = document.getElementById('sync-indicator');
                 if (docSnap.exists()) {
                     window.records = docSnap.data().list || [];
-                    console.log("Data synced from ID:", id, window.records.length, "items");
                 } else {
                     window.records = [];
                 }
+                
                 window.updateUI();
                 if (window.currentTab === 'analysis') window.updateAnalysis();
+                
+                if(indicator) {
+                    indicator.innerText = "雲端同步中";
+                    indicator.className = "text-[10px] font-bold px-3 py-1 bg-emerald-100 text-emerald-600 rounded-full";
+                }
             }, (error) => {
                 console.error("Snapshot error:", error);
-                // 如果是權限錯誤，通常是因為路徑不符合安全性規則
-                showToast("同步失敗：請檢查路徑或權限");
+                showToast("同步失敗");
             });
         }
 
@@ -115,75 +104,17 @@
                 return;
             }
 
-            const isCustom = window.isUsingCustomId;
-            // 同樣修正儲存路徑
-            const recordsRef = isCustom 
-                ? doc(window.db, 'artifacts', window.appId, 'public', 'data', 'shared_records', window.currentActiveUid)
-                : doc(window.db, 'artifacts', window.appId, 'users', window.currentActiveUid, 'data', 'records');
+            const recordsRef = doc(window.db, 'artifacts', window.appId, 'users', window.currentActiveUid, 'data', 'records');
 
             try {
-                await setDoc(recordsRef, { list: newRecords });
+                await setDoc(recordsRef, { 
+                    list: newRecords,
+                    lastUpdated: Date.now()
+                });
             } catch (err) {
                 console.error("Save error", err);
-                showToast("雲端儲存失敗");
+                showToast("儲存失敗");
             }
-        };
-
-        window.openModal = (id) => {
-            const modal = document.getElementById(id);
-            if (modal) {
-                modal.classList.remove('hide');
-                modal.classList.add('flex');
-            }
-            if(id === 'id-modal') {
-                const current = localStorage.getItem('custom_sync_id') || "";
-                const input = document.getElementById('custom-id-input');
-                if (input) input.value = current;
-            }
-        };
-
-        window.closeModal = (id) => {
-            const modal = document.getElementById(id);
-            if (modal) {
-                modal.classList.add('hide');
-                modal.classList.remove('flex');
-            }
-        };
-
-        window.setCustomId = () => {
-            const newId = document.getElementById('custom-id-input').value.trim();
-            if (newId === "") {
-                showToast("ID 不可為空");
-                return;
-            }
-            
-            localStorage.setItem('custom_sync_id', newId);
-            window.currentActiveUid = newId;
-            window.isUsingCustomId = true;
-            
-            updateSyncStatusUI(newId, true);
-            
-            if (window.db) {
-                setupRealtimeSync(window.db, newId, true);
-            }
-            
-            showToast(`已成功切換 ID: ${newId}`);
-            closeModal('id-modal');
-            switchTab('input');
-        };
-
-        window.resetToSystemIdAction = () => {
-            localStorage.removeItem('custom_sync_id');
-            const originalUid = window.systemUid || "loading...";
-            window.currentActiveUid = originalUid;
-            window.isUsingCustomId = false;
-            
-            updateSyncStatusUI(originalUid, false);
-            if (window.db && window.systemUid) setupRealtimeSync(window.db, originalUid, false);
-            
-            showToast("已恢復原始私有帳號");
-            closeModal('reset-modal');
-            switchTab('input');
         };
 
         window.onload = () => {
@@ -204,41 +135,15 @@
         .hide { display: none !important; }
         .editing-mode { border: 2px solid #2563eb !important; background-color: #eff6ff !important; }
         .toast { position: fixed; bottom: 80px; left: 50%; transform: translateX(-50%); background: #334155; color: white; padding: 8px 16px; border-radius: 20px; font-size: 12px; z-index: 3000; transition: opacity 0.3s; pointer-events: none; }
-        .modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 2000; align-items: center; justify-content: center; backdrop-filter: blur(4px); }
     </style>
 </head>
 <body class="pb-20">
     <div id="toast" class="toast opacity-0">提示訊息</div>
 
-    <!-- 自定義 ID 彈窗 -->
-    <div id="id-modal" class="modal-overlay hide px-4">
-        <div class="bg-white rounded-3xl p-6 w-full max-w-sm shadow-2xl">
-            <h3 class="text-lg font-bold text-slate-800 mb-2">共享帳號 ID</h3>
-            <p class="text-xs text-slate-500 mb-4">輸入自定義 ID 可與其他設備共享數據（數據將存於公共區域）。</p>
-            <input type="text" id="custom-id-input" placeholder="例如: our-home-2024" class="w-full p-4 rounded-xl bg-slate-100 border-none outline-none mb-4 font-mono text-center">
-            <div class="flex gap-2">
-                <button onclick="closeModal('id-modal')" class="flex-1 py-3 text-slate-500 font-bold text-sm">取消</button>
-                <button onclick="setCustomId()" class="flex-1 py-3 bg-blue-600 text-white rounded-xl font-bold text-sm shadow-lg shadow-blue-200">確定切換</button>
-            </div>
-        </div>
-    </div>
-
-    <!-- 重置 ID 確認彈窗 -->
-    <div id="reset-modal" class="modal-overlay hide px-4">
-        <div class="bg-white rounded-3xl p-6 w-full max-w-sm shadow-2xl">
-            <h3 class="text-lg font-bold text-slate-800 mb-2">恢復原始帳號？</h3>
-            <p class="text-xs text-slate-500 mb-6">確定要斷開共享 ID 並回到系統預設的私有 ID 嗎？</p>
-            <div class="flex gap-2">
-                <button onclick="closeModal('reset-modal')" class="flex-1 py-3 text-slate-500 font-bold text-sm">取消</button>
-                <button onclick="resetToSystemIdAction()" class="flex-1 py-3 bg-rose-500 text-white rounded-xl font-bold text-sm shadow-lg shadow-rose-200">確定重置</button>
-            </div>
-        </div>
-    </div>
-
     <div class="max-w-md mx-auto p-4 md:max-w-4xl md:p-8">
         <header class="mb-6 flex justify-between items-center">
             <h1 class="text-2xl font-bold text-slate-800">收豬簿 🐷</h1>
-            <div id="sync-indicator" class="text-[10px] font-bold px-3 py-1 bg-emerald-100 text-emerald-600 rounded-full">雲端已連線</div>
+            <div id="sync-indicator" class="text-[10px] font-bold px-3 py-1 bg-slate-100 text-slate-400 rounded-full">準備中...</div>
         </header>
 
         <nav class="flex bg-white rounded-2xl shadow-sm mb-6 p-1 border border-slate-200">
@@ -355,25 +260,12 @@
         <div id="tab-settings" class="hide space-y-6">
             <div class="bg-blue-600 p-8 rounded-3xl text-white shadow-xl relative overflow-hidden">
                 <div class="relative z-10">
-                    <div class="flex justify-between items-start mb-4">
-                        <h3 class="text-xl font-bold">帳號同步設定</h3>
-                        <span id="is-shared-tag" class="hide bg-amber-400 text-amber-900 text-[10px] px-2 py-0.5 rounded-full font-bold">共享模式</span>
+                    <h3 class="text-xl font-bold mb-4">帳號資訊</h3>
+                    <div class="bg-black/10 p-5 rounded-2xl mb-2 border border-white/10">
+                        <label class="text-[10px] font-bold opacity-70 mb-2 block uppercase tracking-wider">我的私有同步 ID</label>
+                        <p id="user-id-display" class="text-sm font-mono break-all bg-white/5 p-3 rounded-xl border border-white/5 text-center">載入中...</p>
                     </div>
-                    
-                    <div class="bg-black/10 p-5 rounded-2xl mb-6 border border-white/10">
-                        <label class="text-[10px] font-bold opacity-70 mb-2 block uppercase tracking-wider">當前連線 ID</label>
-                        <p id="user-id-display" class="text-lg font-mono break-all mb-4 bg-white/5 p-3 rounded-xl border border-white/5 text-center">載入中...</p>
-                        
-                        <div class="grid grid-cols-1 gap-2">
-                            <button onclick="window.openModal('id-modal')" class="w-full bg-white text-blue-600 p-4 rounded-xl text-sm font-bold flex justify-between items-center active:scale-95 transition-transform shadow-lg">
-                                <span>切換共享 ID</span>
-                                <span class="opacity-50">➔</span>
-                            </button>
-                            <button onclick="window.openModal('reset-modal')" class="w-full bg-blue-500/50 hover:bg-blue-500 text-white p-4 rounded-xl text-sm font-bold mt-2 transition-colors active:scale-95">
-                                回到個人私有空間
-                            </button>
-                        </div>
-                    </div>
+                    <p class="text-[10px] opacity-60 text-center italic">數據已自動加密備份至私有雲端空間</p>
                 </div>
                 <div class="absolute -right-10 -bottom-10 w-40 h-40 bg-white/10 rounded-full blur-3xl"></div>
             </div>
