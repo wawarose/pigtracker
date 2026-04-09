@@ -1,0 +1,655 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>收豬簿 - 雲端同步版</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.0.0"></script>
+    
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, getDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'finance-tracker-default';
+
+        window.db = db;
+        window.auth = auth;
+        window.appId = appId;
+        
+        let currentUnsubscribe = null;
+
+        // 初始化與登入
+        async function init() {
+            try {
+                const savedSharedUid = localStorage.getItem('shared_uid');
+                
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+                
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        const effectiveUid = savedSharedUid || user.uid;
+                        window.currentUser = user;
+                        window.currentActiveUid = effectiveUid;
+                        
+                        const displayEl = document.getElementById('user-id-display');
+                        if (displayEl) displayEl.innerText = effectiveUid;
+                        
+                        const tagEl = document.getElementById('is-shared-tag');
+                        if (tagEl) tagEl.classList.toggle('hide', !savedSharedUid);
+                        
+                        setupRealtimeSync(effectiveUid);
+                    }
+                });
+            } catch (error) {
+                console.error("Auth failed", error);
+                showToast("雲端連線失敗");
+            }
+        }
+
+        function setupRealtimeSync(uid) {
+            if (currentUnsubscribe) currentUnsubscribe();
+            
+            const recordsRef = doc(db, 'artifacts', appId, 'users', uid, 'data', 'records');
+
+            currentUnsubscribe = onSnapshot(recordsRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    window.records = docSnap.data().list || [];
+                    window.updateUI();
+                    if (window.currentTab === 'analysis') window.updateAnalysis();
+                } else {
+                    window.records = [];
+                    window.updateUI();
+                }
+            }, (err) => {
+                console.error("Sync error:", err);
+                showToast("無法讀取數據");
+            });
+        }
+
+        window.saveToCloud = async (newRecords) => {
+            if (!window.currentActiveUid) return;
+            const recordsRef = doc(db, 'artifacts', appId, 'users', window.currentActiveUid, 'data', 'records');
+            try {
+                await setDoc(recordsRef, { list: newRecords });
+                updateSyncIndicator('success');
+            } catch (err) {
+                console.error("Save error", err);
+                updateSyncIndicator('error');
+            }
+        };
+
+        // 切換帳號邏輯
+        window.switchAccount = async () => {
+            const targetUid = document.getElementById('target-uid-input').value.trim();
+            if (!targetUid) {
+                showToast("請輸入 ID");
+                return;
+            }
+            
+            showToast("正在連接共享帳號...");
+            localStorage.setItem('shared_uid', targetUid);
+            window.currentActiveUid = targetUid;
+            
+            const displayEl = document.getElementById('user-id-display');
+            if (displayEl) displayEl.innerText = targetUid;
+            
+            const tagEl = document.getElementById('is-shared-tag');
+            if (tagEl) tagEl.classList.remove('hide');
+            
+            setupRealtimeSync(targetUid);
+            window.closeModal('share-modal');
+        };
+
+        window.resetToOwnAccount = () => {
+            if (confirm("確定要恢復到原本的個人帳號嗎？")) {
+                localStorage.removeItem('shared_uid');
+                location.reload();
+            }
+        };
+
+        window.onload = () => {
+            init();
+            const dateInput = document.getElementById('date');
+            if (dateInput) dateInput.value = toLocalDateString(new Date());
+            setRange('month');
+            populateFilterOptions('list-category-filter');
+            populateFilterOptions('analysis-category-filter');
+        };
+
+    </script>
+
+    <style>
+        body { font-family: 'PingFang TC', 'Microsoft JhengHei', sans-serif; background-color: #f1f5f9; }
+        .tab-active { color: #2563eb; border-bottom: 2px solid #2563eb; }
+        .range-btn-active { background-color: white; color: #2563eb; box-shadow: 0 1px 2px rgba(0,0,0,0.05); }
+        .hide { display: none !important; }
+        .no-scrollbar::-webkit-scrollbar { display: none; }
+        .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+        .editing-mode { border: 2px solid #2563eb !important; background-color: #eff6ff !important; }
+        .toast { position: fixed; bottom: 80px; left: 50%; transform: translateX(-50%); background: #334155; color: white; padding: 8px 16px; border-radius: 20px; font-size: 12px; z-index: 1000; transition: opacity 0.3s; }
+        .modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: flex; align-items: center; justify-content: center; z-index: 500; }
+        select { appearance: none; background-image: url("data:image/svg+xml;charset=UTF-8,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3e%3cpolyline points='6 9 12 15 18 9'%3e%3c/polyline%3e%3c/svg%3e"); background-repeat: no-repeat; background-position: right 1rem center; background-size: 1em; }
+    </style>
+</head>
+<body class="pb-20 md:pb-8">
+    <div id="toast" class="toast opacity-0 pointer-events-none">提示訊息</div>
+
+    <!-- 同步彈窗 -->
+    <div id="share-modal" class="modal-overlay hide" onclick="if(event.target === this) window.closeModal('share-modal')">
+        <div class="bg-white p-6 rounded-3xl w-[90%] max-w-xs shadow-2xl transform transition-all">
+            <h3 class="font-bold text-lg mb-2 text-slate-800">同步家人帳號</h3>
+            <p class="text-xs text-slate-500 mb-6 leading-relaxed">輸入家人的「同步 ID (UID)」後，你們將即時共享同一份數據。這會暫時取代你目前的顯示內容。</p>
+            <input type="text" id="target-uid-input" placeholder="貼上家人分享的 ID..." class="w-full p-4 bg-slate-100 rounded-2xl mb-6 text-xs outline-none focus:ring-2 focus:ring-blue-500 border-none">
+            <div class="flex gap-3">
+                <button onclick="window.closeModal('share-modal')" class="flex-1 py-3 text-sm font-bold text-slate-400 hover:text-slate-600">取消</button>
+                <button onclick="window.switchAccount()" class="flex-1 py-3 text-sm font-bold bg-blue-600 text-white rounded-xl shadow-md active:scale-95 transition-transform">開始同步</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="max-w-md mx-auto md:max-w-4xl p-4 md:p-8">
+        <header class="mb-6 flex justify-between items-center">
+            <h1 class="text-2xl font-bold text-slate-800">收豬簿 <span class="text-xs font-normal text-blue-500">Cloud Sync</span></h1>
+            <div id="sync-indicator" class="text-[10px] font-bold px-3 py-1.5 rounded-full bg-slate-200 text-slate-500 flex items-center gap-1.5 shadow-sm">
+                <span id="sync-dot" class="w-2 h-2 rounded-full bg-emerald-500"></span>
+                <span id="sync-text">已連線</span>
+            </div>
+        </header>
+
+        <!-- 主導航 -->
+        <nav class="flex bg-white rounded-2xl shadow-sm mb-6 overflow-hidden border border-slate-200 p-1">
+            <button onclick="switchTab('input')" id="tab-btn-input" class="flex-1 py-3 text-sm font-bold transition-all tab-active rounded-xl">新增紀錄</button>
+            <button onclick="switchTab('analysis')" id="tab-btn-analysis" class="flex-1 py-3 text-sm font-bold transition-all text-slate-400 rounded-xl">數據分析</button>
+            <button onclick="switchTab('settings')" id="tab-btn-settings" class="flex-1 py-3 text-sm font-bold transition-all text-slate-400 rounded-xl">設定</button>
+        </nav>
+
+        <!-- 新增紀錄頁面 -->
+        <div id="tab-input" class="space-y-6">
+            <div id="form-container" class="bg-white p-6 rounded-3xl shadow-sm border border-slate-200 transition-all">
+                <div class="flex justify-between items-center mb-6">
+                    <h2 id="form-title" class="text-lg font-bold text-slate-700">記一筆帳</h2>
+                    <button id="cancel-edit-btn" onclick="cancelEdit()" class="hide text-xs text-rose-500 font-bold bg-rose-50 px-3 py-1 rounded-full">取消編輯</button>
+                </div>
+                
+                <div class="flex p-1 bg-slate-100 rounded-2xl mb-6">
+                    <button id="type-expense" onclick="setType('expense')" class="flex-1 py-3 text-sm font-bold rounded-xl transition-all bg-white text-blue-600 shadow-sm">支出</button>
+                    <button id="type-income" onclick="setType('income')" class="flex-1 py-3 text-sm font-bold rounded-xl transition-all text-slate-500">收入</button>
+                </div>
+
+                <form id="finance-form" class="space-y-5">
+                    <input type="hidden" id="edit-id" value="">
+                    <div class="grid grid-cols-2 gap-4">
+                        <div class="col-span-2">
+                            <label class="block text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1.5 ml-1">金額 (HKD)</label>
+                            <input type="number" id="amount" required step="any" placeholder="0.00" class="w-full p-5 text-3xl font-black rounded-2xl border-none bg-slate-50 focus:ring-4 focus:ring-blue-100 outline-none transition-all">
+                        </div>
+                        <div>
+                            <label class="block text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1.5 ml-1">分類</label>
+                            <select id="category" class="w-full p-4 rounded-2xl border-none bg-slate-50 focus:ring-4 focus:ring-blue-100 outline-none font-medium text-slate-700"></select>
+                        </div>
+                        <div>
+                            <label class="block text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1.5 ml-1">日期</label>
+                            <input type="date" id="date" required class="w-full p-4 rounded-2xl border-none bg-slate-50 focus:ring-4 focus:ring-blue-100 outline-none font-medium text-slate-700">
+                        </div>
+                        <div class="col-span-2">
+                            <label class="block text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1.5 ml-1">備註</label>
+                            <input type="text" id="remarks" placeholder="這筆錢花在哪裡了？" class="w-full p-4 rounded-2xl border-none bg-slate-50 focus:ring-4 focus:ring-blue-100 outline-none font-medium">
+                        </div>
+                    </div>
+                    <button type="submit" id="submit-btn" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-black py-5 rounded-2xl shadow-xl shadow-blue-200 transition-all transform active:scale-95 text-lg">儲存紀錄</button>
+                </form>
+            </div>
+
+            <div class="bg-white p-6 rounded-3xl shadow-sm border border-slate-200 overflow-hidden">
+                <div class="flex justify-between items-center mb-4">
+                    <h3 class="text-md font-bold text-slate-700">最近紀錄</h3>
+                    <select id="list-category-filter" onchange="window.currentListFilter = this.value; window.updateUI();" class="text-xs font-bold text-slate-500 bg-slate-100 px-4 py-2 rounded-xl border-none focus:ring-2 focus:ring-blue-400 outline-none min-w-[100px]"></select>
+                </div>
+                <div id="recent-list" class="space-y-3"></div>
+            </div>
+        </div>
+
+        <!-- 數據分析頁面 -->
+        <div id="tab-analysis" class="hide space-y-6">
+            <div class="bg-white p-6 rounded-3xl shadow-sm border border-slate-200">
+                <div class="flex flex-col gap-4 mb-6">
+                    <div class="flex justify-between items-center">
+                        <h2 class="text-lg font-bold text-slate-700">收支概覽</h2>
+                        <div class="flex bg-slate-100 p-1 rounded-xl">
+                            <button onclick="setRange('day')" id="range-day" class="px-4 py-1.5 text-xs font-bold rounded-lg transition-all text-slate-500">本日</button>
+                            <button onclick="setRange('month')" id="range-month" class="px-4 py-1.5 text-xs font-bold rounded-lg transition-all text-slate-500">本月</button>
+                            <button onclick="setRange('year')" id="range-year" class="px-4 py-1.5 text-xs font-bold rounded-lg transition-all text-slate-500">本年</button>
+                        </div>
+                    </div>
+
+                    <div id="custom-date-picker" class="grid grid-cols-2 gap-3 p-4 bg-slate-50 rounded-2xl border border-slate-100">
+                        <div>
+                            <label class="block text-[10px] text-slate-400 font-bold mb-1 ml-1 uppercase">開始日期</label>
+                            <input type="date" id="start-date" onchange="updateAnalysis('custom')" class="w-full p-2.5 text-xs rounded-xl border-none bg-white shadow-sm outline-none focus:ring-2 focus:ring-blue-400">
+                        </div>
+                        <div>
+                            <label class="block text-[10px] text-slate-400 font-bold mb-1 ml-1 uppercase">結束日期</label>
+                            <input type="date" id="end-date" onchange="updateAnalysis('custom')" class="w-full p-2.5 text-xs rounded-xl border-none bg-white shadow-sm outline-none focus:ring-2 focus:ring-blue-400">
+                        </div>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-3 gap-3 mb-8">
+                    <div class="text-center p-4 rounded-2xl bg-emerald-50 border border-emerald-100">
+                        <p class="text-[10px] text-emerald-600 uppercase font-black mb-1">總收入</p>
+                        <p id="range-income" class="text-lg font-black text-emerald-700 truncate">$0</p>
+                    </div>
+                    <div class="text-center p-4 rounded-2xl bg-rose-50 border border-rose-100">
+                        <p class="text-[10px] text-rose-600 uppercase font-black mb-1">總支出</p>
+                        <p id="range-expense" class="text-lg font-black text-rose-700 truncate">$0</p>
+                    </div>
+                    <div class="text-center p-4 rounded-2xl bg-blue-50 border border-blue-100 shadow-sm">
+                        <p class="text-[10px] text-blue-600 uppercase font-black mb-1">淨餘額</p>
+                        <p id="range-net" class="text-lg font-black text-blue-700 truncate">$0</p>
+                    </div>
+                </div>
+
+                <div class="flex flex-col md:flex-row gap-8 items-center justify-center">
+                    <div class="h-60 w-60 relative flex-shrink-0">
+                        <canvas id="analysisChart"></canvas>
+                    </div>
+                    <div id="category-details" class="w-full space-y-3"></div>
+                </div>
+            </div>
+
+            <div class="bg-white p-6 rounded-3xl shadow-sm border border-slate-200">
+                <div class="flex justify-between items-center mb-4">
+                    <h3 class="text-md font-bold text-slate-700">詳細紀錄 <span id="filtered-count" class="ml-2 text-[10px] font-black text-blue-500 bg-blue-50 px-2 py-0.5 rounded-full uppercase">0 Records</span></h3>
+                    <select id="analysis-category-filter" onchange="window.analysisListFilter = this.value; window.updateAnalysis();" class="text-xs font-bold text-slate-500 bg-slate-100 px-4 py-2 rounded-xl border-none focus:ring-2 focus:ring-blue-400 outline-none min-w-[100px]"></select>
+                </div>
+                <div id="filtered-records-list" class="space-y-3"></div>
+            </div>
+        </div>
+
+        <!-- 設定頁面 -->
+        <div id="tab-settings" class="hide space-y-6">
+            <div class="bg-gradient-to-br from-blue-600 to-indigo-700 p-8 rounded-3xl shadow-xl text-white">
+                <div class="flex items-center gap-3 mb-6">
+                    <div class="p-2 bg-white/20 rounded-xl">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z" />
+                        </svg>
+                    </div>
+                    <h3 class="text-xl font-black">帳號與同步</h3>
+                </div>
+                
+                <div class="space-y-4">
+                    <div class="bg-black/10 p-5 rounded-2xl backdrop-blur-sm border border-white/10">
+                        <div class="flex justify-between items-center mb-2">
+                            <label class="block text-[10px] font-black uppercase opacity-60 tracking-widest">當前作用中 ID</label>
+                            <span id="is-shared-tag" class="hide bg-amber-400 text-amber-900 text-[10px] px-2 py-0.5 rounded-full font-black shadow-sm">共享模式</span>
+                        </div>
+                        <p id="user-id-display" class="text-sm font-mono break-all bg-black/20 p-3 rounded-xl select-all cursor-pointer hover:bg-black/30 transition-colors mb-5" onclick="copyUID()">載入中...</p>
+                        <div class="grid grid-cols-2 gap-3">
+                            <button onclick="window.openModal('share-modal')" class="bg-white text-blue-600 text-sm py-3 rounded-xl font-black shadow-lg hover:bg-slate-50 transition-all active:scale-95">同步他人 ID</button>
+                            <button onclick="resetToOwnAccount()" class="bg-rose-500/80 hover:bg-rose-500 text-white text-sm py-3 rounded-xl font-black shadow-lg transition-all active:scale-95">恢復本人</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="bg-white p-6 rounded-3xl shadow-sm border border-slate-200">
+                <h3 class="text-md font-bold mb-6 text-slate-700">數據工具</h3>
+                <div class="grid grid-cols-2 gap-4">
+                    <button onclick="exportToCSV()" class="bg-slate-800 text-white p-4 rounded-2xl text-xs font-black shadow-lg active:scale-95 transition-all">匯出 CSV 備份</button>
+                    <button onclick="document.getElementById('importFile').click()" class="border-2 border-slate-100 text-slate-600 p-4 rounded-2xl text-xs font-black hover:bg-slate-50 transition-all">匯入外部 CSV</button>
+                    <input type="file" id="importFile" onchange="importFromCSV(this)" class="hidden" accept=".csv">
+                </div>
+                <button onclick="clearData()" class="w-full mt-6 text-xs text-rose-400 font-bold py-2 hover:text-rose-600">清除應用快取 (Troubleshooting)</button>
+            </div>
+            <div class="text-center opacity-30"><p class="text-[10px] text-slate-400 uppercase tracking-[0.3em] font-bold">Pig Tracker v1.1</p></div>
+        </div>
+    </div>
+
+    <script>
+        // 定義全局函數
+        window.openModal = (id) => {
+            const el = document.getElementById(id);
+            if (el) el.classList.remove('hide');
+        };
+        window.closeModal = (id) => {
+            const el = document.getElementById(id);
+            if (el) el.classList.add('hide');
+        };
+
+        const categories = {
+            expense: [
+                { name: '餐飲', icon: '🍕', color: '#f87171' }, { name: '交通', icon: '🚗', color: '#60a5fa' },
+                { name: '購物', icon: '🛍️', color: '#fbbf24' }, { name: '娛樂', icon: '🎮', color: '#a78bfa' },
+                { name: '居家', icon: '🏠', color: '#4ade80' }, { name: '其他支出', icon: '📦', color: '#94a3b8' }
+            ],
+            income: [
+                { name: '薪資', icon: '💰', color: '#10b981' }, { name: '獎金', icon: '🎊', color: '#34d399' },
+                { name: '投資', icon: '📈', color: '#059669' }, { name: '其他收入', icon: '🧧', color: '#047857' }
+            ]
+        };
+
+        window.records = [];
+        window.currentTab = 'input';
+        let currentType = 'expense';
+        let currentRange = 'month'; 
+        window.currentListFilter = 'all'; 
+        window.analysisListFilter = 'all'; 
+        let analysisChart = null;
+        let isEditing = false;
+
+        function toLocalDateString(date) {
+            const y = date.getFullYear();
+            const m = String(date.getMonth() + 1).padStart(2, '0');
+            const d = String(date.getDate()).padStart(2, '0');
+            return `${y}-${m}-${d}`;
+        }
+
+        function showToast(msg) {
+            const t = document.getElementById('toast');
+            t.innerText = msg; t.classList.remove('opacity-0');
+            setTimeout(() => t.classList.add('opacity-0'), 2500);
+        }
+
+        function copyUID() {
+            const uid = document.getElementById('user-id-display').innerText;
+            const el = document.createElement('textarea');
+            el.value = uid; document.body.appendChild(el); el.select();
+            document.execCommand('copy'); document.body.removeChild(el);
+            showToast("ID 已複製到剪貼簿");
+        }
+
+        function switchTab(tab) {
+            window.currentTab = tab;
+            ['input', 'analysis', 'settings'].forEach(t => {
+                const el = document.getElementById(`tab-${t}`);
+                if (el) el.classList.toggle('hide', t !== tab);
+                const btn = document.getElementById(`tab-btn-${t}`);
+                if (btn) btn.classList.toggle('tab-active', t === tab);
+                if (btn) btn.classList.toggle('text-slate-400', t !== tab);
+            });
+            
+            if (tab === 'analysis') {
+                updateAnalysis();
+            } else if (tab === 'input') {
+                updateUI();
+            }
+        }
+
+        function populateFilterOptions(selectId) {
+            const select = document.getElementById(selectId);
+            if (!select) return;
+            select.innerHTML = '<option value="all">所有分類</option>';
+            
+            const groupExp = document.createElement('optgroup');
+            groupExp.label = "支出";
+            categories.expense.forEach(c => {
+                const opt = document.createElement('option');
+                opt.value = c.name;
+                opt.innerText = `${c.icon} ${c.name}`;
+                groupExp.appendChild(opt);
+            });
+            select.appendChild(groupExp);
+
+            const groupInc = document.createElement('optgroup');
+            groupInc.label = "收入";
+            categories.income.forEach(c => {
+                const opt = document.createElement('option');
+                opt.value = c.name;
+                opt.innerText = `${c.icon} ${c.name}`;
+                groupInc.appendChild(opt);
+            });
+            select.appendChild(groupInc);
+        }
+
+        function updateSyncIndicator(status) {
+            const dot = document.getElementById('sync-dot');
+            const text = document.getElementById('sync-text');
+            if (status === 'success') { dot.className = 'w-2 h-2 rounded-full bg-emerald-500'; text.innerText = '已同步'; }
+            else if (status === 'error') { dot.className = 'w-2 h-2 rounded-full bg-rose-500'; text.innerText = '同步錯誤'; }
+        }
+
+        window.updateUI = () => {
+            const list = document.getElementById('recent-list');
+            if(!list) return;
+            list.innerHTML = '';
+            const filtered = (window.records || []).filter(r => window.currentListFilter === 'all' || r.category === window.currentListFilter);
+            if (filtered.length === 0) { list.innerHTML = '<div class="text-center py-10"><p class="text-slate-300 text-xs font-bold uppercase tracking-wider">Empty Records</p></div>'; return; }
+            filtered.slice(0, 20).forEach((rec) => list.appendChild(createRecordElement(rec)));
+        };
+
+        document.getElementById('finance-form').onsubmit = async (e) => {
+            e.preventDefault();
+            const amt = document.getElementById('amount').value, cat = document.getElementById('category').value, date = document.getElementById('date').value, remarks = document.getElementById('remarks').value, editId = document.getElementById('edit-id').value;
+            let newRecords = [...(window.records || [])];
+            if (isEditing && editId) {
+                const idx = newRecords.findIndex(r => r.id == editId);
+                if (idx !== -1) newRecords[idx] = { ...newRecords[idx], type: currentType, category: cat, amount: amt, date, remarks };
+                cancelEdit();
+            } else {
+                newRecords.unshift({ type: currentType, category: cat, amount: amt, date, remarks, id: Date.now() });
+                document.getElementById('amount').value = ''; document.getElementById('remarks').value = '';
+            }
+            window.saveToCloud(newRecords);
+        };
+
+        window.deleteRecordByRecordId = (recordId) => {
+            if (!confirm('確定刪除此筆紀錄？')) return;
+            const newRecords = window.records.filter(r => r.id !== recordId);
+            window.saveToCloud(newRecords);
+        };
+
+        function setType(type) {
+            currentType = type;
+            const isExp = type === 'expense';
+            document.getElementById('type-expense').className = isExp ? 'flex-1 py-3 text-sm font-bold rounded-xl bg-white text-blue-600 shadow-sm' : 'flex-1 py-3 text-sm font-bold rounded-xl text-slate-500';
+            document.getElementById('type-income').className = !isExp ? 'flex-1 py-3 text-sm font-bold rounded-xl bg-white text-emerald-600 shadow-sm' : 'flex-1 py-3 text-sm font-bold rounded-xl text-slate-500';
+            populateCategories();
+        }
+
+        function populateCategories() {
+            const select = document.getElementById('category'); if (!select) return;
+            const currentVal = select.value; select.innerHTML = '';
+            categories[currentType].forEach(cat => {
+                const opt = document.createElement('option');
+                opt.value = cat.name; opt.innerText = `${cat.icon} ${cat.name}`;
+                select.appendChild(opt);
+            });
+            if (currentVal && Array.from(select.options).some(o => o.value === currentVal)) select.value = currentVal;
+        }
+
+        function createRecordElement(rec) {
+            const div = document.createElement('div');
+            div.className = "group flex justify-between items-center p-4 rounded-2xl bg-slate-50 border border-slate-100 hover:bg-white hover:shadow-md transition-all";
+            const catIcon = [...categories.expense, ...categories.income].find(c => c.name === rec.category)?.icon || '❓';
+            div.innerHTML = `
+                <div class="flex items-center gap-4">
+                    <div class="w-10 h-10 rounded-xl bg-white flex items-center justify-center text-lg shadow-sm border border-slate-100">${catIcon}</div>
+                    <div>
+                        <p class="text-sm font-bold text-slate-700">${rec.category}</p>
+                        <p class="text-[10px] text-slate-400 font-medium">${rec.date} ${rec.remarks ? '· ' + rec.remarks : ''}</p>
+                    </div>
+                </div>
+                <div class="flex items-center gap-3">
+                    <p class="text-sm font-black ${rec.type === 'expense' ? 'text-rose-500' : 'text-emerald-500'}">${rec.type === 'expense' ? '-' : '+'}$${parseFloat(rec.amount).toLocaleString()}</p>
+                    <div class="flex opacity-0 group-hover:opacity-100 transition-opacity">
+                        <button onclick="editRecord(${rec.id})" class="p-1.5 text-slate-300 hover:text-blue-500"><svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" /></svg></button>
+                        <button onclick="deleteRecordByRecordId(${rec.id})" class="p-1.5 text-slate-300 hover:text-rose-500"><svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7" /></svg></button>
+                    </div>
+                </div>
+            `;
+            return div;
+        }
+
+        window.editRecord = (id) => {
+            const rec = window.records.find(r => r.id === id); if (!rec) return;
+            switchTab('input'); isEditing = true;
+            document.getElementById('edit-id').value = id;
+            document.getElementById('form-title').innerText = '編輯此筆數據';
+            document.getElementById('cancel-edit-btn').classList.remove('hide');
+            document.getElementById('form-container').classList.add('editing-mode');
+            setType(rec.type);
+            document.getElementById('amount').value = rec.amount;
+            document.getElementById('category').value = rec.category;
+            document.getElementById('date').value = rec.date;
+            document.getElementById('remarks').value = rec.remarks || '';
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+        };
+
+        window.cancelEdit = () => {
+            isEditing = false; document.getElementById('edit-id').value = '';
+            document.getElementById('form-title').innerText = '記一筆帳';
+            document.getElementById('cancel-edit-btn').classList.add('hide');
+            document.getElementById('form-container').classList.remove('editing-mode');
+            document.getElementById('amount').value = ''; document.getElementById('remarks').value = '';
+            document.getElementById('date').value = toLocalDateString(new Date()); setType('expense');
+        };
+
+        window.setRange = (range) => {
+            currentRange = range;
+            const now = new Date();
+            let start, end;
+            if (currentRange === 'day') { start = end = toLocalDateString(now); }
+            else if (currentRange === 'month') {
+                start = toLocalDateString(new Date(now.getFullYear(), now.getMonth(), 1));
+                end = toLocalDateString(new Date(now.getFullYear(), now.getMonth() + 1, 0));
+            } else if (currentRange === 'year') {
+                start = toLocalDateString(new Date(now.getFullYear(), 0, 1));
+                end = toLocalDateString(new Date(now.getFullYear(), 11, 31));
+            }
+            document.getElementById('start-date').value = start;
+            document.getElementById('end-date').value = end;
+            updateAnalysis();
+        };
+
+        window.updateAnalysis = (trigger) => {
+            const ranges = ['day', 'month', 'year'];
+            ranges.forEach(r => {
+                const btn = document.getElementById(`range-${r}`);
+                if (btn) btn.classList.toggle('range-btn-active', currentRange === r && trigger !== 'custom');
+            });
+            if (trigger === 'custom') { currentRange = 'custom'; ranges.forEach(r => document.getElementById(`range-${r}`).classList.remove('range-btn-active')); }
+
+            const start = document.getElementById('start-date').value || '1970-01-01';
+            const end = document.getElementById('end-date').value || '2099-12-31';
+            const dateFiltered = (window.records || []).filter(r => r.date >= start && r.date <= end);
+            
+            let inc = 0, exp = 0; const catMap = {};
+            dateFiltered.forEach(r => {
+                const v = parseFloat(r.amount) || 0;
+                if(r.type === 'income') inc += v;
+                else { exp += v; catMap[r.category] = (catMap[r.category] || 0) + v; }
+            });
+
+            document.getElementById('range-income').innerText = `$${inc.toLocaleString()}`;
+            document.getElementById('range-expense').innerText = `$${exp.toLocaleString()}`;
+            document.getElementById('range-net').innerText = `$${(inc - exp).toLocaleString()}`;
+            
+            renderCategoryDetails(catMap, exp);
+            renderChart(catMap, exp);
+            const finalFiltered = dateFiltered.filter(r => window.analysisListFilter === 'all' || r.category === window.analysisListFilter);
+            renderFilteredList(finalFiltered);
+        };
+
+        function renderCategoryDetails(data, totalExp) {
+            const container = document.getElementById('category-details'); if (!container) return;
+            container.innerHTML = '';
+            const sorted = Object.entries(data).sort((a, b) => b[1] - a[1]);
+            if (sorted.length === 0) { container.innerHTML = '<p class="text-xs text-slate-300 font-bold text-center py-4">NO EXPENSES</p>'; return; }
+            sorted.forEach(([cat, val]) => {
+                const percent = totalExp > 0 ? ((val / totalExp) * 100).toFixed(1) : 0;
+                const catObj = categories.expense.find(c => c.name === cat);
+                const item = document.createElement('div');
+                item.className = "flex items-center gap-3 text-xs bg-slate-50 p-2.5 rounded-xl border border-slate-100";
+                item.innerHTML = `
+                    <span class="w-3 h-3 rounded-full shadow-sm" style="background-color: ${catObj?.color || '#94a3b8'}"></span>
+                    <span class="flex-1 font-bold text-slate-600">${cat}</span>
+                    <span class="text-slate-400 font-medium">$${val.toLocaleString()}</span>
+                    <span class="font-black text-slate-800">${percent}%</span>
+                `;
+                container.appendChild(item);
+            });
+        }
+
+        function renderFilteredList(filteredRecords) {
+            const list = document.getElementById('filtered-records-list');
+            if (!list) return;
+            document.getElementById('filtered-count').innerText = `${filteredRecords.length} Records`;
+            list.innerHTML = '';
+            const sorted = [...filteredRecords].sort((a, b) => new Date(b.date) - new Date(a.date));
+            sorted.forEach(rec => list.appendChild(createRecordElement(rec)));
+        }
+
+        function renderChart(data, totalExp) {
+            const canvas = document.getElementById('analysisChart'); if (!canvas) return;
+            const ctx = canvas.getContext('2d');
+            if (analysisChart) analysisChart.destroy();
+            analysisChart = new Chart(ctx, {
+                type: 'doughnut',
+                data: {
+                    labels: Object.keys(data),
+                    datasets: [{ data: Object.values(data), backgroundColor: Object.keys(data).map(l => categories.expense.find(c => c.name === l)?.color || '#ccc'), borderWidth: 4, borderColor: '#fff', hoverOffset: 10 }]
+                },
+                options: { 
+                    responsive: true, 
+                    maintainAspectRatio: false, 
+                    cutout: '70%',
+                    plugins: { 
+                        datalabels: { display: false }, 
+                        legend: { display: false },
+                        tooltip: {
+                            backgroundColor: '#334155',
+                            padding: 12,
+                            titleFont: { size: 14, weight: 'bold' },
+                            bodyFont: { size: 13 },
+                            cornerRadius: 12,
+                            displayColors: false
+                        }
+                    } 
+                }
+            });
+        }
+
+        window.exportToCSV = () => {
+            let csv = "\uFEFF日期,類型,分類,金額,備註\n";
+            (window.records || []).forEach(r => csv += `${r.date},${r.type === 'expense' ? '支出' : '收入'},${r.category},${r.amount},${r.remarks || ''}\n`);
+            const blob = new Blob([csv], { type: 'text/csv' });
+            const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'finance_backup.csv'; a.click();
+        };
+
+        window.importFromCSV = (input) => {
+            if (!input.files[0]) return;
+            const reader = new FileReader();
+            reader.onload = (e) => {
+                try {
+                    const lines = e.target.result.split('\n');
+                    const newRecs = [];
+                    for(let i=1; i<lines.length; i++) {
+                        const cols = lines[i].split(','); if(cols.length < 4) continue;
+                        newRecs.push({ id: Date.now()+i, date: cols[0].trim(), type: cols[1].includes('收入') ? 'income' : 'expense', category: cols[2].trim(), amount: cols[3].trim(), remarks: (cols[4] || '').trim() });
+                    }
+                    window.saveToCloud([...newRecs, ...(window.records || [])]);
+                    showToast("導入成功");
+                } catch(err) {
+                    showToast("導入格式錯誤");
+                }
+            };
+            reader.readAsText(input.files[0]);
+        };
+
+        window.clearData = () => { if(confirm('這將清除本地緩存並重新連線雲端，確定嗎？')) { localStorage.clear(); location.reload(); } };
+    </script>
+</body>
+</html>
